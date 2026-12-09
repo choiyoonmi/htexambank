@@ -45,6 +45,35 @@ function fileBlock(f) {
   try { return { type: "text", text: Buffer.from(f.data, "base64").toString("utf8") }; } catch { return { type: "text", text: "" }; }
 }
 
+// '7,8과' / '7·8과' / '7~9과' / 'Lesson 7, 8' → [7,8] (1~20 만, 연도 같은 긴 숫자는 버림)
+function unitNums(t) {
+  const s = String(t || "").replace(/\d{3,}/g, " ");
+  const read = (g) => { const out = new Set();
+    g.replace(/(\d{1,2})\s*[~\-–]\s*(\d{1,2})/g, (m, a, b) => { for (let i = +a; i <= +b && i - a < 10; i++) out.add(i); return " "; })
+     .replace(/\d{1,2}/g, (m) => { out.add(+m); return m; });
+    return [...out]; };
+  // '7,8과'·'7~9과'·'Lesson 7, 8'처럼 '과/Lesson/Unit'에 붙은 숫자만 단원으로 본다('2학기'의 2는 빼기)
+  const groups = [];
+  s.replace(/((?:\d{1,2}\s*[,·~\-–&및와]\s*)*\d{1,2})\s*과/g, (m, g) => { groups.push(g); return m; });
+  s.replace(/(?:lesson|unit|\bL)\s*((?:\d{1,2}\s*[,·~\-–&]\s*(?:lesson|unit|L)?\s*)*\d{1,2})/gi, (m, g) => { groups.push(g); return m; });
+  const nums = groups.length ? groups.flatMap(read) : (/학기|학년/.test(s) ? [] : read(s));
+  return [...new Set(nums)].filter((n) => n >= 1 && n <= 20);
+}
+// 12/09 남천중2 기말: '7,8과'라 썼는데 7과 자료만 들어가 8과가 통째로 빠졌고, 본문 500단어 한도로 둘째 과는 어차피 잘렸다
+// → 과마다 본문을 따로 받고(units), 합친 passage 는 다른 영역용, 범위 단원 칸과 대조해 빠진 과(missingUnits)를 알려 준다
+function fixUnits(p, scopeUnits) {
+  const units = (Array.isArray(p.units) ? p.units : []).filter((u) => u && String(u.passage || "").trim());
+  p.units = units;
+  if (units.length) p.passage = units.map((u) => "[" + u.unit + (u.title ? " — " + u.title : "") + "]\n" + String(u.passage).trim()).join("\n");
+  const have = new Set(units.flatMap((u) => unitNums(u.unit)));
+  const miss = [];
+  const add = (x) => { const n = unitNums(x)[0]; if (n ? (!have.has(n) && !miss.some((y) => unitNums(y)[0] === n)) : !miss.includes(x)) miss.push(n ? n + "과" : String(x)); };
+  unitNums(scopeUnits).forEach((n) => add(n + "과"));
+  (Array.isArray(p.missingUnits) ? p.missingUnits : []).forEach((x) => add(String(x)));
+  p.missingUnits = miss;
+  return p;
+}
+
 // ---------- 1) 분석 ----------
 const ANALYZE_SYSTEM = `너는 대한민국 중·고 영어 내신 기출 분석 전문가다.
 업로드된 '기출 시험지'(스캔 이미지/PDF일 수 있음)와 '시험범위 자료'를 읽고,
@@ -54,6 +83,7 @@ const ANALYZE_SYSTEM = `너는 대한민국 중·고 영어 내신 기출 분석
 - 유형·형식·난이도·함정·서술형 형식은 그 학교의 고유 특성이므로 반드시 포착한다.
 - 특히 서술형의 '형식'(다중조건 영작 / 표형식 어법수정 / 문장전환·결합 / 배열영작 등)을 구체적으로 기록한다.
 - 시험범위(본문/문법/의사소통/부교재)에서 목표문법·핵심어휘·의사소통기능·본문을 추출한다.
+- '범위 단원'에 적힌 과(예: 7·8과)마다 따로 본문·주제·목표문법을 뽑는다. 한 과만 자료가 있으면 그 과만 채우고, 없는 과는 missingUnits 에 적는다(지어내지 말 것).
 
 JSON 스키마:
 {
@@ -62,7 +92,8 @@ JSON 스키마:
  "functions": ["의사소통기능1","의사소통기능2"],
  "vocab": ["핵심어휘1","핵심어휘2"],
  "topics": ["시험범위 단원별 본문 주제·소재를 한 줄씩(예: '7과 세계의 계절 축제 — 홀리·송크란'). 범위 자료가 없으면 단원 이름에서 짐작하지 말고 빈 배열"],
- "passage": "시험범위의 핵심 Reading 본문만 간결히(최대 500단어). 교재 전체·문제·해설을 옮기지 말 것. 없으면 빈 문자열",
+ "units": [{"unit":"7과","title":"그 과 Reading 제목","passage":"그 과의 Reading 본문을 과마다 따로(과당 최대 700단어, 길면 핵심 장면 위주로 원문 문장 그대로). 문제·해설·직독직해 표시는 빼고 영어 본문만"}],
+ "missingUnits": ["'범위 단원'에 적혀 있는데 첨부·텍스트에서 본문을 못 찾은 과(예: '8과'). 다 있으면 빈 배열"],
  "seomulHint": "이 학교 서술형을 재현하기 위한 구체 지침(형식·조건 스타일)"
 }`;
 
@@ -79,10 +110,10 @@ app.post("/.netlify/functions/analyze", async (req, res) => {
     for (const f of scopeFiles) content.push(fileBlock(f));
     let profileObj;
     for (let i = 0; i < 3; i++) {
-      try { const text = await callClaude({ system: ANALYZE_SYSTEM, content, max_tokens: 8000 }); profileObj = extractObj(text); break; }
+      try { const text = await callClaude({ system: ANALYZE_SYSTEM, content, max_tokens: 16000 }); profileObj = extractObj(text); break; }
       catch (err) { if (i === 2) throw err; }
     }
-    res.json(profileObj);
+    res.json(fixUnits(profileObj, scopeUnits));
   } catch (e) {
     res.status(502).json({ error: "분석 실패: " + (e.message || String(e)) });
   }
@@ -112,7 +143,8 @@ const GEN_GUIDELINE = `너는 대한민국 중·고 영어 내신 '적중 예상
 // 외부지문(11/18): 교과서에 없는 '처음 보는 글'을 그 학교 선생님 방식으로 직접 써서 출제
 const EXT_GUIDE = `[외부지문 영역 — 위 '범위 밖 창작 금지'의 예외]
 - 이 영역은 교과서 본문을 쓰지 않는다. 선생님이 직접 쓴 것 같은 '처음 보는 글'을 새로 써서 출제한다.
-- 글감은 반드시 [이번 시험 범위]의 단원 주제(topics)·본문에서 뻗어 나간 것이다: 같은 주제의 다른 인물·사례·배경지식 글, 또는 이번 본문 내용을 대화문·일기·안내문으로 바꾼 변형.
+- 글감은 반드시 [이번 시험 범위]의 단원 주제(topics)·본문에서 뻗어 나간 '배경지식 글'이다: 본문 원작의 작가·인물 소개, 본문 속 과학·사회 개념 설명(예: 시간여행 이야기 → 나비효과), 같은 주제의 다른 실제 사례.
+- 교과서 본문의 줄거리·장면·문장을 다시 쓰거나 대화문·일기·안내문으로 바꿔 쓰는 '변형글'은 금지다(그건 외부지문이 아니다). 본문에 나온 같은 축제·인물·사건을 다시 다루지 않는다.
 - 아래 [이 학교 외부지문 기출 패턴]은 '지난 시험'의 기록이다. 유형·형식·배점·출제 방식(예: 단원 주제 연계, 자작 글)만 참고하고, 거기 적힌 소재·인물·이야기(메모)는 절대 다시 쓰지 않는다.
 - 아래 [이 묶음에 쓸 소재]가 주어지면 지문마다 그 소재를 순서대로 하나씩 쓴다.
 - 아래 [이 묶음에 쓸 지문 — 학교 부교재 원문]이 주어지면 새 글을 쓰지 말고 그 원문을 지문으로 그대로 싣는다(문항에 필요한 밑줄·기호·빈칸·(A) 우리말 박스 표시만 넣는다). 이 경우 위 글감·길이 규칙은 따르지 않는다.
@@ -149,9 +181,9 @@ app.post("/.netlify/functions/generate", async (req, res) => {
       try {
         const t = await callClaude({ system: "너는 중학교 영어 내신 출제 교사다. 순수 JSON 문자열 배열만 출력한다.", max_tokens: 1200, content: [{ type: "text", text:
           "이번 시험: " + (examName || "-") + " / 범위 단원: " + (scopeUnits || "-") + "\n[단원 주제]\n" + (profile.topics || []).join("\n") +
-          "\n[본문 요약]\n" + String(profile.passage || "").slice(0, 1500) +
+          "\n[본문 요약]\n" + String(profile.passage || "").slice(0, 4000) +
           "\n[지난 시험 외부지문 — 이 소재는 쓰지 말 것]\n" + (extPattern || "-") +
-          "\n\n위 '이번 범위' 단원 주제에서 뻗어 나간, 서로 겹치지 않는 외부지문 소재를 정확히 " + need + "개 정하라. 단원마다 고르게 나누고, 교과서 본문과 같은 이야기·지난 시험 소재는 피한다. 각 원소는 '단원 · 소재 한 줄(한국어)' 형식. JSON 배열만." }] });
+          "\n\n위 '이번 범위' 단원 주제에서 뻗어 나간, 서로 겹치지 않는 외부지문 소재를 정확히 " + need + "개 정하라. 단원마다 고르게 나눈다. 소재는 배경지식 글이어야 한다(본문 원작 작가·인물 소개, 본문 속 개념 설명, 같은 주제의 다른 실제 사례). 교과서 본문에 나온 축제·인물·사건을 바꿔 쓴 변형글과 지난 시험 소재는 금지. 각 원소는 '단원 · 소재 한 줄(한국어)' 형식. JSON 배열만." }] });
         extTopics = extractArr(t).map(String).slice(0, need);
       } catch (e) { extTopics = []; }
     }
@@ -176,17 +208,27 @@ app.post("/.netlify/functions/generate", async (req, res) => {
         (!extPass.length && extTopics.length ? "[이 묶음에 쓸 소재]\n" + extTopics.slice(j * (CHUNK / 2), j * (CHUNK / 2) + Math.ceil(c / 2)).join("\n") + "\n" : "") : "") +
       "순수 JSON 배열만 출력하라.";
     // 안정성: 5문항씩 나눠 생성(각 3회 재시도). 속도: 묶음들을 병렬로 동시 처리.
+    // 독해(12/09): 과가 둘 이상이면 문항을 과마다 고르게 나누고, 묶음마다 그 과 본문만 준다(문제지에도 과별 [본문]을 따로 싣는다)
+    const units = section === "독해" && Array.isArray(profile.units) ? profile.units.filter((u) => u && u.passage) : [];
+    const segs = [];
+    if (units.length > 1) {
+      let left = count;
+      units.forEach((u, ui) => { const share = Math.ceil(left / (units.length - ui)); left -= share; for (let d = 0; d < share; d += CHUNK) segs.push({ c: Math.min(CHUNK, share - d), unit: u }); });
+    } else for (let d = 0; d < count; d += CHUNK) segs.push({ c: Math.min(CHUNK, count - d), unit: null });
     const jobs = [];
-    for (let done = 0, j = 0; done < count; done += CHUNK, j++) {
-      const c = Math.min(CHUNK, count - done);
+    for (let j = 0, done = 0; j < segs.length; done += segs[j].c, j++) {
+      const { c, unit } = segs[j];
+      if (!c) continue;
       const sn = startNum + done, jj = j;
       jobs.push((async () => {
-        const user = buildUser(c, sn, jj);
+        let user = buildUser(c, sn, jj);
+        if (unit) user = user.replace("[본문 passage]\n" + (profile.passage || "(제공된 본문 없음)"), "[본문 passage — " + unit.unit + " 만]\n" + unit.passage) +
+          "\n이 묶음은 " + unit.unit + " 본문으로만 출제하고, 발문은 '윗글'로 참조한다.";
         for (let i = 0; i < 3; i++) {
           try {
             const text = await callClaude({ system: GEN_GUIDELINE, content: [{ type: "text", text: user }], max_tokens: 8000 });
             // 번호가 빠진 발문에 번호를 붙인다(11/19 외부지문 둘째 문항 번호 빠짐)
-            return extractArr(text).map((q, k) => { q.n = sn + k; const st = String(q.stem || "").trim(); q.stem = /^\d+\s*[.)]/.test(st) ? st.replace(/^\d+/, String(sn + k)) : (sn + k) + ". " + st; return q; });
+            return extractArr(text).slice(0, c).map((q, k) => { q.n = sn + k; if (unit) q.unit = unit.unit; const st = String(q.stem || "").trim(); q.stem = /^\d+\s*[.)]/.test(st) ? st.replace(/^\d+/, String(sn + k)) : (sn + k) + ". " + st; return q; });
           }
           catch (err) { if (i === 2) throw err; }
         }

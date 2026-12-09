@@ -221,6 +221,14 @@ async function run(){
     if(!scopeFiles.length && scopeText.length < 300 && !confirm('③ 범위에 교과서 본문(PDF·사진)이나 본문 글이 없어요.\n단원 이름만으로는 생성기가 '+units+' 내용을 몰라서, 독해·외부지문이 범위와 다르게 나와요.\n\n본문을 올리려면 [취소], 그래도 만들려면 [확인]을 눌러 주세요.')){ go.disabled=false; return; }
     const profile = await post('/.netlify/functions/analyze', { school, grade, scopeText, gichul, scopeFiles, examName:exam, scopeUnits:units });
     log('   유형 프로파일 확보 완료.');
+    // 12/09: '7,8과'라 쓰고 7과 자료만 올려 8과가 통째로 빠진 채 만들어졌다 → 돈 드는 생성 전에 멈춘다
+    const gotUnits=(profile.units||[]).map(u=>u.unit+' ('+String(u.passage||'').split(/\s+/).length+'단어)');
+    if(gotUnits.length) log('   찾은 본문: '+gotUnits.join(', '));
+    const missU=profile.missingUnits||[];
+    if(missU.length){
+      log('   ⚠ 자료에서 못 찾은 단원: '+missU.join(', '));
+      if(!confirm('⚠ 범위 단원에 '+missU.join(', ')+'이(가) 있는데, 올린 자료에서 그 본문을 못 찾았어요.\n이대로 만들면 '+missU.join(', ')+' 문제는 하나도 안 나와요.\n\n'+(gotUnits.length?'찾은 본문: '+gotUnits.join(', ')+'\n\n':'')+'자료를 더 올리려면 [취소], 그래도 만들려면 [확인]을 눌러 주세요.')){ log('멈췄어요. ③에 빠진 단원 자료를 올리고 다시 눌러 주세요.'); go.disabled=false; return; }
+    }
 
     const useExt = document.getElementById('extOn').checked;
     if(useExt && !EXT) await loadExt();
@@ -360,12 +368,16 @@ async function buildDoc(all, profile, hdr, isAnswer){
       if(q.tag) body.push(new Paragraph({spacing:{after:40},indent:{left:150},children:[new TextRun({text:q.tag,size:13,italics:true,color:"7030A0"})]}));
     });
   }else{
-    let cur="";
+    let cur="", curU=null;
+    const UP={}; (profile.units||[]).forEach(u=>{ UP[u.unit]=u; });
     const T={"어법":"Ⅰ. 어법","독해":"Ⅱ. 독해 — 아래 [본문]을 읽고 답하시오","어휘":"Ⅲ. 어휘","의사소통":"Ⅳ. 의사소통","서술형":"Ⅴ. 서술형","외부지문":"Ⅱ-2. 외부지문 — 처음 보는 글을 읽고 답하시오"};
     all.forEach(q=>{
       if(q.sec!==cur){cur=q.sec;body.push(H1(T[cur]||q.sec));
-        if(cur==="독해" && profile.passage){ body.push(box(["[본문]"].concat(String(profile.passage).split(/\n+/).filter(Boolean)))); }
+        if(cur==="독해" && profile.passage && !(q.unit && UP[q.unit])){ body.push(box(["[본문]"].concat(String(profile.passage).split(/\n+/).filter(Boolean)))); }
       }
+      // 과별 독해(12/09): 과가 바뀔 때마다 그 과 본문을 싣는다
+      if(q.sec==="독해" && q.unit && UP[q.unit] && q.unit!==curU){ curU=q.unit; const u=UP[q.unit];
+        body.push(box(["[본문 — "+u.unit+(u.title?" · "+u.title:"")+"]"].concat(String(u.passage).split(/\n+/).filter(Boolean)))); }
       body.push(stem(q.stem||(q.n+".")));
       if(q.box&&q.box.length) body.push(box(q.box));
       (q.ch||[]).forEach(c=>body.push(ch(c)));
